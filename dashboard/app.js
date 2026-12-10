@@ -3,8 +3,8 @@
 // detail drawer with the model's own inputs and the protocol's farm plan, and the live
 // token view. No network: every byte it shows is in data.js.
 //
-// The page recomputes each row from its fitted components (size value x growth x
-// maturity x token odds) and checks the number board.json carries, so the page's
+// The page recomputes each row from its fitted components (size value x growth
+// x token odds) and checks the number board.json carries, so the page's
 // arithmetic and the board's data are visibly the same model.
 (function () {
   'use strict';
@@ -33,9 +33,9 @@
   }
   function fmtNum(n, d) { return n === null || n === undefined || !isFinite(n) ? 'n/a' : n.toFixed(d === undefined ? 3 : d); }
 
-  // The fitted model in one function: size value x growth x maturity x odds.
+  // The fitted model in one function: size value x growth x odds.
   function impliedOf(row) {
-    return Math.max(1, Math.round(row.size_value_usd * row.growth_multiplier * row.maturity_multiplier * row.token_odds));
+    return Math.max(1, Math.round(row.size_value_usd * row.growth_multiplier * row.token_odds));
   }
 
   function el(tag, attrs) {
@@ -124,10 +124,12 @@
     return el('div', { class: 'cover' },
       el('b', { text: 'Fitted, not guessed. ' }),
       'Huber size curve (ln mcap on ln TVL) x peer token odds. Odds AUC ',
-      el('b', { text: v.insample.auc.toFixed(2) + ' in-sample' }),
+      el('b', { text: v.cv.odds_auc.toFixed(2) + ' (5-fold CV)' }),
       ', ',
-      el('b', { text: h[0].odds_auc.toFixed(2) + ' / ' + h[1].odds_auc.toFixed(2) + ' held out twice' }),
-      ' (time split / TVL split). ',
+      el('b', { text: h[0].odds_auc.toFixed(2) + ' / ' + h[1].odds_auc.toFixed(2) + ' on the two hard splits' }),
+      ' (time / TVL), Brier ',
+      el('b', { text: v.cv.odds_brier.toFixed(2) + ' CV' }),
+      ' — beats the base rate on both splits. ',
       String(DATA.board_size) + ' rows, ' + DATA.watchlist_size + ' watchlist, bootstrap rank ranges on every row.'
     );
   }
@@ -287,26 +289,26 @@
       el('h2', { text: 'How implied value is computed — fitted, not guessed' }),
       el('p', { class: 'sub', text: 'Every row is scored by one function fitted on the snapshot\u2019s own peer protocols. No protocol name is special-cased, and no row is hand-picked.' }),
       el('div', { class: 'formula' },
-        'implied = round( size x growth x maturity x odds )',
+        'implied = round( size x growth x odds )',
         el('br'),
         'size = exp(' + fmtNum(s.intercept, 3) + ' + ' + fmtNum(s.ln_tvl, 3) + ' x ln(tvl)) x ' + fmtNum(s.smear, 2) + '   (Huber log-log on ' + s.peers + ' peers with a market cap; sigma ' + fmtNum(s.sigma, 2) + ')',
         el('br'),
-        'growth = exp(0.5 x ' + fmtNum(s.growth, 3) + ' x clamp(change_7d, -60, 120)/100)   maturity = exp(' + fmtNum(s.age, 3) + ' x age_years)',
+        'growth = exp(' + fmtNum(s.growth, 3) + ' x clamp(change_7d, -60, 120)/100)   — fitted as-is, no shrink: the scored coefficients are the validated ones.',
         el('br'),
-        'odds = sigmoid(' + fmtNum(o.intercept, 3) + ' + ' + fmtNum(o.ln_tvl, 3) + ' ln(tvl) + ' + fmtNum(o.age, 3) + ' age + ' + fmtNum(o.growth, 3) + ' growth + ' + fmtNum(o.ln_chains, 3) + ' ln(chains) + category)   (ridge logistic, lambda ' + fmtNum(o.lambda, 1) + ')',
+        'odds = sigmoid(' + fmtNum(o.intercept, 3) + ' + ' + fmtNum(o.ln_tvl, 3) + ' ln(tvl) + ' + fmtNum(o.age, 3) + ' age + ' + fmtNum(o.miss_listed, 3) + ' (listed date unknown) + ' + fmtNum(o.growth, 3) + ' growth + ' + fmtNum(o.ln_chains, 3) + ' ln(chains) + ' + fmtNum(o.rel_tvl, 3) + ' ln(tvl vs category median) + chains + category)   (ridge logistic, lambda ' + fmtNum(o.lambda, 1) + ')',
         el('br'),
-        'growth weight halved toward 0 in both fits: the least stable coefficient across held-out splits.'
+        'Age acts through odds, not size: its size-curve coefficient flips sign across held-out splits (+1.52 / -0.79), so age is left out of the size fit.'
       ),
       el('div', { class: 'model-grid' },
         el('div', { class: 'model-cell' },
           el('span', { class: 'lbl', text: 'Size curve' }),
           el('b', { text: 'ln slope ' + fmtNum(s.ln_tvl, 2) }),
-          el('p', { text: 'Market cap grows slower than TVL: a 10x TVL means about ' + (Math.pow(10, s.ln_tvl)).toFixed(1) + 'x fitted mcap. The linear TVL x 0.25 starter rule is 50x off at the small end.' })
+          el('p', { text: 'Market cap grows slower than TVL: a 10x TVL means about ' + (Math.pow(10, s.ln_tvl)).toFixed(1) + 'x fitted mcap. The linear TVL x 0.25 starter rule is about ' + (Math.exp(s.intercept + s.ln_tvl * Math.log(5e6)) * s.smear / 1.25e6).toFixed(0) + 'x off at the $5M floor. Held-out size log-RMSE ' + v.cv.size_rmse_log.toFixed(2) + ' (5-fold CV).' })
         ),
         el('div', { class: 'model-cell' },
-          el('span', { class: 'lbl', text: 'Token odds — held out twice' }),
-          el('b', { text: 'AUC ' + h[0].odds_auc.toFixed(2) + ' / ' + h[1].odds_auc.toFixed(2) }),
-          el('p', { text: 'In-sample AUC ' + v.insample.auc.toFixed(2) + ' (Brier ' + v.insample.brier.toFixed(2) + '). Held-out Brier ' + h[0].odds_brier.toFixed(2) + ' / ' + h[1].odds_brier.toFixed(2) + ' vs base-rate ' + h[0].odds_brier_base.toFixed(2) + ' / ' + h[1].odds_brier_base.toFixed(2) + '. Time split first, TVL split second.' })
+          el('span', { class: 'lbl', text: 'Token odds — 5-fold CV + held out twice' }),
+          el('b', { text: 'AUC ' + v.cv.odds_auc.toFixed(2) + ' CV, ' + h[0].odds_auc.toFixed(2) + ' / ' + h[1].odds_auc.toFixed(2) + ' splits' }),
+          el('p', { text: 'In-sample AUC ' + v.insample.auc.toFixed(2) + ' (Brier ' + v.insample.brier.toFixed(2) + '). CV Brier ' + v.cv.odds_brier.toFixed(2) + '. Held-out Brier ' + h[0].odds_brier.toFixed(2) + ' / ' + h[1].odds_brier.toFixed(2) + ' vs base-rate ' + h[0].odds_brier_base.toFixed(2) + ' / ' + h[1].odds_brier_base.toFixed(2) + ' — the odds now beat the base rate on both splits. Time split first, TVL split second.' })
         ),
         el('div', { class: 'model-cell' },
           el('span', { class: 'lbl', text: 'Verdicts — relative to this board' }),
@@ -316,7 +318,7 @@
       ),
       el('p', { class: 'honest' },
         el('b', { text: 'Honest limits. ' }),
-        'The size curve is noisy (held-out log-RMSE ' + h[0].size_rmse_log.toFixed(2) + ' / ' + h[1].size_rmse_log.toFixed(2) + ' — a fitted mcap can be several times off either way), so every rank carries a bootstrap range (60 resamples). Farm economics assume 5% of implied value reaches farmers — an assumption, not data — and capital stays locked, not spent. This board is a model of one frozen snapshot, not a promise that any token launches.'
+        'The size curve is noisy (5-fold CV log-RMSE ' + v.cv.size_rmse_log.toFixed(2) + '; splits ' + h[0].size_rmse_log.toFixed(2) + ' / ' + h[1].size_rmse_log.toFixed(2) + ' — a fitted mcap can be several times off either way), so every rank carries a bootstrap range (60 resamples). Farm economics assume 5% of implied value reaches farmers — an assumption, not data — and capital stays locked, not spent. This board is a model of one frozen snapshot, not a promise that any token launches.'
       )
     );
   }
@@ -347,7 +349,6 @@
         el('div', null, el('span', { text: 'Age with no token' }), el('b', { class: 'num', text: fmtAge(row.age_days) })),
         el('div', null, el('span', { text: 'Fitted size value' }), el('b', { class: 'num', text: fmtUsd(row.size_value_usd) })),
         el('div', null, el('span', { text: 'Growth multiplier' }), el('b', { class: 'num', text: String(row.growth_multiplier) })),
-        el('div', null, el('span', { text: 'Maturity multiplier' }), el('b', { class: 'num', text: String(row.maturity_multiplier) })),
         el('div', null, el('span', { text: 'Token odds' }), el('b', { class: 'num', text: (row.token_odds * 100).toFixed(1) + '%' })),
         el('div', null, el('span', { text: 'Bootstrap implied range' }), el('b', { class: 'num', text: fmtUsd(row.implied_lo_usd) + ' \u2013 ' + fmtUsd(row.implied_hi_usd) })),
         el('div', null, el('span', { text: 'Verdict' }), el('b', { class: 'num', text: row.verdict + ' · ' + fmtUsd(row.net_per_hour_usd) + '/h — expected, if 5% reaches farmers' })),

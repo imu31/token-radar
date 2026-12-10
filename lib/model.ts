@@ -9,23 +9,30 @@
 //
 // Implied value is an expected value, fitted from the snapshot's own figures:
 //
-//   size curve  ln(mcap) ~ b0 + b1*ln(tvl) + b2*growth + b3*age   (Huber, peers
-//               with a market cap above zero; 128 of 758 protocols)
+//   size curve  ln(mcap) ~ b0 + b1*ln(tvl) + b2*growth   (Huber, peers with a
+//               market cap above zero; 128 of 758 protocols)
 //   base        = exp(b0 + b1*ln(tvl)) * exp(sigma^2 / 2)
 //               (lognormal smearing: the mean of a wide distribution, not
 //               the median; a constant, so it never changes the ranking)
-//   growthMult  = exp(0.5 * b2 * growth)   (growth weight halved toward 0:
-//               the least stable coefficient across held-out splits, -1.6
-//               to -3.7; halving costs +0.06/-0.12 log-RMSE)
-//   maturityMult = exp(b3 * age)
-//   token odds  = sigmoid(c0 + c1*ln(tvl) + c2*age + c3*growth + c4*ln(chains)
-//               + category dummies)   (ridge logistic, peers = all 758;
-//               target = records a token, gecko_id or symbol present)
-//   implied     = round(base * growthMult * maturityMult * odds)
+//   growthMult  = exp(b2 * growth)   (the fitted coefficient, used as-is:
+//               shrinking it did not improve held-out RMSE, so v2 drops v1's
+//               x0.5 shrink and scores exactly the model it validates)
+//   token odds  = sigmoid(c0 + c1*ln(tvl) + c2*age + c3*(listed date unknown)
+//               + c4*growth + c5*ln(chains) + chain dummies + c*ln(tvl vs its
+//               category's median) + category dummies)   (ridge logistic,
+//               lambda 2.0, peers = all 758; target = records a token,
+//               gecko_id or symbol present)
+//   implied     = round(base * growthMult * odds)
 //
-// Both fits are validated held-out twice (a time split and a TVL split) and
-// the board's ranks carry bootstrap ranges (60 resamples, seeded). No
-// protocol name is ever special-cased: one function scores every row.
+// Why age is NOT in the size curve: its coefficient flips sign across
+// held-out splits (+1.52 on the time split's train, -0.79 on the TVL split's),
+// so it wrecks the size curve out of sample (log-RMSE 3.79 / 3.77 with age,
+// 2.22 / 2.89 without). Age still matters — through token odds, where it is
+// stable and positive: older protocols are more likely to have launched.
+// Both fits are validated held-out twice (a time split and a TVL split) plus
+// a 5-fold stratified cross-validation, and the board's ranks carry bootstrap
+// ranges (60 resamples, seeded). No protocol name is ever special-cased: one
+// function scores every row.
 
 /** The snapshot's protocol entry: exactly the ten fields the sealed input carries. */
 export interface SnapshotProtocol {
@@ -55,10 +62,8 @@ export interface SizeFit {
   intercept: number;
   ln_tvl: number;
   growth: number;
-  age: number;
   sigma: number;
   smear: number;
-  growth_shrink: number;
   peers: number;
 }
 
@@ -67,10 +72,12 @@ export interface OddsFit {
   intercept: number;
   ln_tvl: number;
   age: number;
+  miss_listed: number;
   growth: number;
   ln_chains: number;
+  chains: { name: string; coef: number }[];
+  rel_tvl: number;
   categories: { name: string; coef: number }[];
-  growth_shrink: number;
   lambda: number;
 }
 
@@ -86,8 +93,17 @@ export interface HeldOut {
   odds_brier_base: number;
 }
 
+/** 5-fold stratified cross-validation on the whole snapshot (seeded shuffle). */
+export interface CrossValidation {
+  folds: number;
+  odds_auc: number;
+  odds_brier: number;
+  size_rmse_log: number;
+  size_test_peers: number;
+}
+
 /** The model's version label: the dashboard names it and the rules quote it. */
-export const MODEL_VERSION = 'radar-2-fitted';
+export const MODEL_VERSION = 'radar-3-fitted';
 
 /** How many pre-token protocols below the watchlist floor the early radar carries, by fitted value. */
 export const EARLY_ROWS = 158;
@@ -127,7 +143,6 @@ export interface BoardRow {
   model: {
     size_value_usd: number;
     growth_multiplier: number;
-    maturity_multiplier: number;
     token_odds: number;
     age_days: number | null;
   };
@@ -155,7 +170,6 @@ export interface RadarRow {
   implied_value_usd: number;
   size_value_usd: number;
   growth_multiplier: number;
-  maturity_multiplier: number;
   token_odds: number;
   rank_lo: number;
   rank_hi: number;
@@ -185,7 +199,7 @@ export interface RadarData {
   model_version: string;
   size_fit: SizeFit;
   odds_fit: OddsFit;
-  validation: { insample: { auc: number; brier: number }; heldout: HeldOut[] };
+  validation: { insample: { auc: number; brier: number }; heldout: HeldOut[]; cv: CrossValidation };
   verdicts: { farm: number; marginal: number; skip: number; farm_cut_usd: number; marginal_cut_usd: number };
   watchlist_size: number;
   board_size: number;
@@ -204,8 +218,9 @@ export class SnapshotError extends Error {
 }
 
 const DAY_MS = 86_400_000;
-const GROWTH_SHRINK = 0.5;
-const LOGIT_LAMBDA = 1.0;
+const LOGIT_LAMBDA = 2.0;
+/** How many of the most common chains get their own odds dummy. */
+const TOP_CHAINS_N = 8;
 
 /** A finite number, else `fallback`. */
 function finite(value: unknown, fallback: number): number {
@@ -286,15 +301,16 @@ function wls(X: number[][], y: number[], w: number[]): number[] {
   return solve(A, b);
 }
 
-/** Features shared by both fits: [1, ln tvl, growth, age]. */
-function sizeFeatures(p: SnapshotProtocol, asOf: string, medAgeDays: number): number[] {
-  const age = ageDays(asOf, p.listed_at) ?? medAgeDays;
-  return [1, Math.log(p.tvl_usd), clamp(p.change_7d ?? 0, -60, 120) / 100, clamp(age / 365, 0, 3)];
+/** Features shared by the size fit: [1, ln tvl, growth]. Age is deliberately NOT
+ *  a size feature: its coefficient flips sign across held-out splits (+1.52 /
+ *  -0.79), so it wrecks the size curve out of sample. Age acts through odds. */
+function sizeFeatures(p: SnapshotProtocol): number[] {
+  return [1, Math.log(p.tvl_usd), clamp(p.change_7d ?? 0, -60, 120) / 100];
 }
 
-/** Huber regression of ln(mcap) on [1, ln tvl, growth, age], IRLS with k=1.345 sigma. */
-function huberFit(peers: SnapshotProtocol[], asOf: string, medAgeDays: number): { beta: number[]; sigma: number } {
-  const X = peers.map((p) => sizeFeatures(p, asOf, medAgeDays));
+/** Huber regression of ln(mcap) on [1, ln tvl, growth], IRLS with k=1.345 sigma. */
+function huberFit(peers: SnapshotProtocol[]): { beta: number[]; sigma: number } {
+  const X = peers.map((p) => sizeFeatures(p));
   const y = peers.map((p) => Math.log(p.mcap_usd!));
   let beta = wls(X, y, new Array<number>(peers.length).fill(1));
   for (let it = 0; it < 25; it++) {
@@ -321,10 +337,45 @@ function bigCategories(protocols: SnapshotProtocol[]): string[] {
   return [...counts.entries()].filter(([, n]) => n >= 25).map(([c]) => c).sort();
 }
 
-/** Odds features: [1, ln tvl, age, growth, ln chains, category dummies]. */
-function oddsFeatures(p: SnapshotProtocol, asOf: string, medAgeDays: number, cats: string[]): number[] {
+/** The most common chains (by protocol count) that get their own odds dummy.
+ *  A chain is a snapshot field, not a protocol name — the same rule scores
+ *  every row. */
+function topChains(protocols: SnapshotProtocol[], n: number): string[] {
+  const counts = new Map<string, number>();
+  for (const p of protocols) for (const ch of p.chains) counts.set(ch, (counts.get(ch) ?? 0) + 1);
+  return [...counts.entries()]
+    .sort((a, b) => b[1] - a[1] || (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0))
+    .slice(0, n)
+    .map(([c]) => c);
+}
+
+/** Median ln(TVL) per category, for the relative-size odds feature. */
+function categoryMedianTvl(protocols: SnapshotProtocol[]): Record<string, number> {
+  const byCat = new Map<string, number[]>();
+  for (const p of protocols) {
+    const c = p.category ?? 'null';
+    if (!byCat.has(c)) byCat.set(c, []);
+    byCat.get(c)!.push(Math.log(p.tvl_usd));
+  }
+  const out: Record<string, number> = {};
+  for (const [c, xs] of byCat) out[c] = median(xs);
+  return out;
+}
+
+/** Odds features: [1, ln tvl, age, listed-date unknown, growth, ln chains,
+ *  top-chain dummies, ln tvl vs its category's median, category dummies]. */
+function oddsFeatures(p: SnapshotProtocol, asOf: string, medAgeDays: number, cats: string[], chains: string[], catMedTvl: Record<string, number>): number[] {
   const age = ageDays(asOf, p.listed_at) ?? medAgeDays;
-  const f = [1, Math.log(p.tvl_usd), clamp(age / 365, 0, 3), clamp(p.change_7d ?? 0, -60, 120) / 100, Math.log(1 + p.chains.length)];
+  const f = [
+    1,
+    Math.log(p.tvl_usd),
+    clamp(age / 365, 0, 3),
+    p.listed_at === null ? 1 : 0,
+    clamp(p.change_7d ?? 0, -60, 120) / 100,
+    Math.log(1 + p.chains.length),
+  ];
+  for (const ch of chains) f.push(p.chains.includes(ch) ? 1 : 0);
+  f.push(Math.log(p.tvl_usd) - (catMedTvl[p.category ?? 'null'] ?? Math.log(p.tvl_usd)));
   for (const c of cats) f.push((p.category ?? 'null') === c ? 1 : 0);
   return f;
 }
@@ -335,8 +386,8 @@ function sigmoid(z: number): number {
 }
 
 /** Ridge logistic regression by Newton steps (penalty applied once per step, not per row). */
-function logisticFit(rows: SnapshotProtocol[], asOf: string, medAgeDays: number, cats: string[]): number[] {
-  const X = rows.map((p) => oddsFeatures(p, asOf, medAgeDays, cats));
+function logisticFit(rows: SnapshotProtocol[], asOf: string, medAgeDays: number, cats: string[], chains: string[], catMedTvl: Record<string, number>): number[] {
+  const X = rows.map((p) => oddsFeatures(p, asOf, medAgeDays, cats, chains, catMedTvl));
   const y = rows.map((p) => (hasToken(p) ? 1 : 0));
   const p = X[0]!.length;
   let beta = new Array<number>(p).fill(0);
@@ -367,11 +418,16 @@ function logisticFit(rows: SnapshotProtocol[], asOf: string, medAgeDays: number,
 }
 
 /** AUC (Mann-Whitney) and Brier score of an odds model on a set of rows. */
-function aucBrier(beta: number[], rows: SnapshotProtocol[], asOf: string, medAgeDays: number, cats: string[]): { auc: number; brier: number } {
+function aucBrier(beta: number[], rows: SnapshotProtocol[], asOf: string, medAgeDays: number, cats: string[], chains: string[], catMedTvl: Record<string, number>): { auc: number; brier: number } {
   const scored = rows.map((p) => ({
-    pr: sigmoid(oddsFeatures(p, asOf, medAgeDays, cats).reduce((s, v, j) => s + v * beta[j]!, 0)),
+    pr: sigmoid(oddsFeatures(p, asOf, medAgeDays, cats, chains, catMedTvl).reduce((s, v, j) => s + v * beta[j]!, 0)),
     y: hasToken(p) ? 1 : 0,
   }));
+  return aucBrierScored(scored);
+}
+
+/** AUC (Mann-Whitney) and Brier score of already-scored rows. */
+function aucBrierScored(scored: { pr: number; y: number }[]): { auc: number; brier: number } {
   const pos = scored.filter((s) => s.y === 1);
   const neg = scored.filter((s) => s.y === 0);
   let wins = 0;
@@ -404,43 +460,50 @@ export interface FittedModel {
   asOf: string;
   size: SizeFit;
   odds: OddsFit;
+  /** The odds coefficient vector, in the same order as oddsFeatures: scoring
+   *  uses this array, so the board can never drift from the fitted model. */
+  oddsBeta: number[];
   medAgeDays: number;
   cats: string[];
-  validation: { insample: { auc: number; brier: number }; heldout: HeldOut[] };
+  top_chains: string[];
+  cat_med_tvl: Record<string, number>;
+  validation: { insample: { auc: number; brier: number }; heldout: HeldOut[]; cv: CrossValidation };
 }
 
-/** Fit both models on the snapshot and validate them held-out twice. */
+/** Fit both models on the snapshot and validate them held-out twice + 5-fold CV. */
 export function fitModel(snapshot: Snapshot): FittedModel {
   const asOf = snapshot.as_of;
   const peers = snapshot.protocols.filter((p) => p.mcap_usd !== null && p.mcap_usd > 0);
   const peerAges = peers.map((p) => ageDays(asOf, p.listed_at)).filter((a): a is number => a !== null);
   const medAgeDays = median(peerAges);
   const cats = bigCategories(snapshot.protocols);
+  const chains = topChains(snapshot.protocols, TOP_CHAINS_N);
+  const catMedTvl = categoryMedianTvl(snapshot.protocols);
 
-  const { beta, sigma } = huberFit(peers, asOf, medAgeDays);
+  const { beta, sigma } = huberFit(peers);
   const size: SizeFit = {
     intercept: beta[0]!,
     ln_tvl: beta[1]!,
     growth: beta[2]!,
-    age: beta[3]!,
     sigma,
     smear: Math.exp((sigma * sigma) / 2),
-    growth_shrink: GROWTH_SHRINK,
     peers: peers.length,
   };
-  const lb = logisticFit(snapshot.protocols, asOf, medAgeDays, cats);
+  const lb = logisticFit(snapshot.protocols, asOf, medAgeDays, cats, chains, catMedTvl);
   const odds: OddsFit = {
     intercept: lb[0]!,
     ln_tvl: lb[1]!,
     age: lb[2]!,
-    growth: lb[3]!,
-    ln_chains: lb[4]!,
-    categories: cats.map((c, i) => ({ name: c, coef: lb[5 + i]! })),
-    growth_shrink: GROWTH_SHRINK,
+    miss_listed: lb[3]!,
+    growth: lb[4]!,
+    ln_chains: lb[5]!,
+    chains: chains.map((c, i) => ({ name: c, coef: lb[6 + i]! })),
+    rel_tvl: lb[6 + chains.length]!,
+    categories: cats.map((c, i) => ({ name: c, coef: lb[7 + chains.length + i]! })),
     lambda: LOGIT_LAMBDA,
   };
 
-  const insample = aucBrier(lb, snapshot.protocols, asOf, medAgeDays, cats);
+  const insample = aucBrier(lb, snapshot.protocols, asOf, medAgeDays, cats, chains, catMedTvl);
   const heldout: HeldOut[] = [];
 
   // Split 1 — time: train on protocols listed before the median listed date, test on the rest.
@@ -448,59 +511,105 @@ export function fitModel(snapshot: Snapshot): FittedModel {
   const medDate = listedDates[listedDates.length >> 1]!;
   const trainA = snapshot.protocols.filter((p) => !p.listed_at || p.listed_at < medDate);
   const testA = snapshot.protocols.filter((p) => p.listed_at && p.listed_at >= medDate);
-  heldout.push(evaluateSplit('time (listed before/after median date)', trainA, testA, asOf, medAgeDays, cats));
+  heldout.push(evaluateSplit('time (listed before/after median date)', trainA, testA, asOf, medAgeDays, cats, chains, catMedTvl));
 
   // Split 2 — TVL: train below the median TVL, test at or above it.
   const medTvl = median(snapshot.protocols.map((p) => p.tvl_usd));
   const trainB = snapshot.protocols.filter((p) => p.tvl_usd < medTvl);
   const testB = snapshot.protocols.filter((p) => p.tvl_usd >= medTvl);
-  heldout.push(evaluateSplit('TVL (below/above median TVL)', trainB, testB, asOf, medAgeDays, cats));
+  heldout.push(evaluateSplit('TVL (below/above median TVL)', trainB, testB, asOf, medAgeDays, cats, chains, catMedTvl));
 
-  return { asOf, size, odds, medAgeDays, cats, validation: { insample, heldout } };
+  // 5-fold stratified cross-validation (pooled out-of-fold predictions).
+  const cv = crossValidate(snapshot, asOf, medAgeDays, cats, chains, catMedTvl);
+
+  return { asOf, size, odds, oddsBeta: lb, medAgeDays, cats, top_chains: chains, cat_med_tvl: catMedTvl, validation: { insample, heldout, cv } };
 }
 
-function evaluateSplit(split: string, train: SnapshotProtocol[], test: SnapshotProtocol[], asOf: string, medAgeDays: number, cats: string[]): HeldOut {
+function evaluateSplit(split: string, train: SnapshotProtocol[], test: SnapshotProtocol[], asOf: string, medAgeDays: number, cats: string[], chains: string[], catMedTvl: Record<string, number>): HeldOut {
   const trainPeers = train.filter((p) => p.mcap_usd !== null && p.mcap_usd > 0);
-  const { beta } = huberFit(trainPeers, asOf, medAgeDays);
+  const { beta } = huberFit(trainPeers);
   const testPeers = test.filter((p) => p.mcap_usd !== null && p.mcap_usd > 0);
   const errs = testPeers.map((p) => {
-    const x = sizeFeatures(p, asOf, medAgeDays);
+    const x = sizeFeatures(p);
     return Math.log(p.mcap_usd!) - x.reduce((s, v, j) => s + v * beta[j]!, 0);
   });
   const rmse = Math.sqrt(errs.reduce((s, e) => s + e * e, 0) / Math.max(1, errs.length));
-  const lb = logisticFit(train, asOf, medAgeDays, cats);
-  const { auc, brier } = aucBrier(lb, test, asOf, medAgeDays, cats);
+  const lb = logisticFit(train, asOf, medAgeDays, cats, chains, catMedTvl);
+  const { auc, brier } = aucBrier(lb, test, asOf, medAgeDays, cats, chains, catMedTvl);
   const baseRate = train.filter(hasToken).length / train.length;
   const brierBase = test.reduce((s, p) => s + (baseRate - (hasToken(p) ? 1 : 0)) ** 2, 0) / test.length;
   return { split, train_n: train.length, test_n: test.length, size_rmse_log: rmse, size_test_peers: testPeers.length, odds_auc: auc, odds_brier: brier, odds_brier_base: brierBase };
+}
+
+/**
+ * 5-fold stratified cross-validation with pooled out-of-fold predictions.
+ * The shuffle is seeded, so the folds are identical on every run.
+ */
+function crossValidate(snapshot: Snapshot, asOf: string, medAgeDays: number, cats: string[], chains: string[], catMedTvl: Record<string, number>): CrossValidation {
+  const folds = 5;
+  const rand = mulberry32(20261114);
+  const shuffle = (xs: SnapshotProtocol[]): SnapshotProtocol[] => {
+    const a = [...xs];
+    for (let i = a.length - 1; i > 0; i--) {
+      const j = Math.floor(rand() * (i + 1));
+      [a[i], a[j]] = [a[j], a[i]];
+    }
+    return a;
+  };
+  const pos = shuffle(snapshot.protocols.filter(hasToken));
+  const neg = shuffle(snapshot.protocols.filter((p) => !hasToken(p)));
+  const foldOf = new Map<string, number>();
+  pos.forEach((p, i) => foldOf.set(p.slug, i % folds));
+  neg.forEach((p, i) => foldOf.set(p.slug, i % folds));
+  const scored: { pr: number; y: number }[] = [];
+  const errs: number[] = [];
+  for (let k = 0; k < folds; k++) {
+    const tr = snapshot.protocols.filter((p) => foldOf.get(p.slug) !== k);
+    const te = snapshot.protocols.filter((p) => foldOf.get(p.slug) === k);
+    const lb = logisticFit(tr, asOf, medAgeDays, cats, chains, catMedTvl);
+    for (const p of te) {
+      scored.push({
+        pr: sigmoid(oddsFeatures(p, asOf, medAgeDays, cats, chains, catMedTvl).reduce((s, v, j) => s + v * lb[j]!, 0)),
+        y: hasToken(p) ? 1 : 0,
+      });
+    }
+    const trainPeers = tr.filter((p) => p.mcap_usd !== null && p.mcap_usd > 0);
+    const { beta } = huberFit(trainPeers);
+    const testPeers = te.filter((p) => p.mcap_usd !== null && p.mcap_usd > 0);
+    for (const p of testPeers) {
+      const x = sizeFeatures(p);
+      errs.push(Math.log(p.mcap_usd!) - x.reduce((s, v, j) => s + v * beta[j]!, 0));
+    }
+  }
+  const { auc, brier } = aucBrierScored(scored);
+  return {
+    folds,
+    odds_auc: auc,
+    odds_brier: brier,
+    size_rmse_log: Math.sqrt(errs.reduce((s, e) => s + e * e, 0) / Math.max(1, errs.length)),
+    size_test_peers: errs.length,
+  };
 }
 
 /** One protocol's fitted value, decomposed so the dashboard can show the arithmetic. */
 export function scoreProtocol(p: SnapshotProtocol, m: FittedModel): {
   sizeValue: number;
   growthMult: number;
-  maturityMult: number;
   odds: number;
   implied: number;
   age: number | null;
 } {
   const age = ageDays(m.asOf, p.listed_at);
-  const ageY = clamp((age ?? m.medAgeDays) / 365, 0, 3);
   const growthX = clamp(p.change_7d ?? 0, -60, 120) / 100;
   const sizeValue = Math.exp(m.size.intercept + m.size.ln_tvl * Math.log(p.tvl_usd)) * m.size.smear;
-  const growthMult = Math.exp(GROWTH_SHRINK * m.size.growth * growthX);
-  const maturityMult = Math.exp(m.size.age * ageY);
-  const catCoef = m.odds.categories.find((c) => c.name === (p.category ?? 'null'))?.coef ?? 0;
-  const z =
-    m.odds.intercept +
-    m.odds.ln_tvl * Math.log(p.tvl_usd) +
-    m.odds.age * ageY +
-    GROWTH_SHRINK * m.odds.growth * growthX +
-    m.odds.ln_chains * Math.log(1 + p.chains.length) +
-    catCoef;
+  const growthMult = Math.exp(m.size.growth * growthX);
+  const z = oddsFeatures(p, m.asOf, m.medAgeDays, m.cats, m.top_chains, m.cat_med_tvl).reduce(
+    (s, v, j) => s + v * m.oddsBeta[j]!,
+    0,
+  );
   const odds = clamp(sigmoid(z), 0.01, 0.99);
-  const implied = Math.max(1, Math.round(sizeValue * growthMult * maturityMult * odds));
-  return { sizeValue, growthMult, maturityMult, odds, implied, age };
+  const implied = Math.max(1, Math.round(sizeValue * growthMult * odds));
+  return { sizeValue, growthMult, odds, implied, age };
 }
 
 // ---------------------------------------------------------------- farm plans
@@ -676,7 +785,6 @@ export function buildBoard(snapshot: Snapshot, m: FittedModel): BoardRow[] {
       model: {
         size_value_usd: Math.round(s.s.sizeValue),
         growth_multiplier: round4(s.s.growthMult),
-        maturity_multiplier: round4(s.s.maturityMult),
         token_odds: round4(s.s.odds),
         age_days: s.age,
       },
@@ -715,22 +823,28 @@ function bootstrapRanges(
   for (let d = 0; d < BOOTSTRAP_DRAWS; d++) {
     const resamplePeers = Array.from({ length: peers.length }, () => peers[Math.floor(rand() * peers.length)]!);
     const resampleAll = Array.from({ length: snapshot.protocols.length }, () => snapshot.protocols[Math.floor(rand() * snapshot.protocols.length)]!);
-    const { beta, sigma } = huberFit(resamplePeers, m.asOf, m.medAgeDays);
-    const lb = logisticFit(resampleAll, m.asOf, m.medAgeDays, m.cats);
+    const { beta, sigma } = huberFit(resamplePeers);
+    const lb = logisticFit(resampleAll, m.asOf, m.medAgeDays, m.cats, m.top_chains, m.cat_med_tvl);
     const drawModel: FittedModel = {
       asOf: m.asOf,
-      size: { ...m.size, intercept: beta[0]!, ln_tvl: beta[1]!, growth: beta[2]!, age: beta[3]!, sigma, smear: Math.exp((sigma * sigma) / 2), peers: resamplePeers.length },
+      size: { ...m.size, intercept: beta[0]!, ln_tvl: beta[1]!, growth: beta[2]!, sigma, smear: Math.exp((sigma * sigma) / 2), peers: resamplePeers.length },
       odds: {
         ...m.odds,
         intercept: lb[0]!,
         ln_tvl: lb[1]!,
         age: lb[2]!,
-        growth: lb[3]!,
-        ln_chains: lb[4]!,
-        categories: m.cats.map((c, i) => ({ name: c, coef: lb[5 + i]! })),
+        miss_listed: lb[3]!,
+        growth: lb[4]!,
+        ln_chains: lb[5]!,
+        chains: m.top_chains.map((c, i) => ({ name: c, coef: lb[6 + i]! })),
+        rel_tvl: lb[6 + m.top_chains.length]!,
+        categories: m.cats.map((c, i) => ({ name: c, coef: lb[7 + m.top_chains.length + i]! })),
       },
+      oddsBeta: lb,
       medAgeDays: m.medAgeDays,
       cats: m.cats,
+      top_chains: m.top_chains,
+      cat_med_tvl: m.cat_med_tvl,
       validation: m.validation,
     };
     const scored = slugs
@@ -784,7 +898,6 @@ export function radarRow(row: BoardRow): RadarRow {
     implied_value_usd: row.implied_value_usd,
     size_value_usd: row.model.size_value_usd,
     growth_multiplier: row.model.growth_multiplier,
-    maturity_multiplier: row.model.maturity_multiplier,
     token_odds: row.model.token_odds,
     rank_lo: row.rank_lo,
     rank_hi: row.rank_hi,

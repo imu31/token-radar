@@ -90,7 +90,7 @@ writeFileSync(join(out, 'dossier.json'), buildDossier(out, { text_max_bytes: TEX
 
 process.stdout.write(
   `token radar: ${snapshot.protocols.length} protocols, ${snapshot.watchlist.length} on the watchlist, ${board.length} rows scored (${radar.early_size} early, ${radar.live_size} live set aside)\n` +
-    `token radar: size fit ln(mcap) = ${model.size.intercept.toFixed(3)} + ${model.size.ln_tvl.toFixed(3)} ln(tvl) ${model.size.growth.toFixed(3)} growth ${model.size.age.toFixed(3)} age, sigma ${model.size.sigma.toFixed(3)}, ${model.size.peers} peers\n` +
-    `token radar: odds AUC in-sample ${model.validation.insample.auc.toFixed(3)}, held-out ${model.validation.heldout.map((h) => `${h.split.split(' ')[0]} ${h.odds_auc.toFixed(3)}`).join(' / ')}\n` +
+    `token radar: size fit ln(mcap) = ${model.size.intercept.toFixed(3)} + ${model.size.ln_tvl.toFixed(3)} ln(tvl) ${model.size.growth.toFixed(3)} growth, sigma ${model.size.sigma.toFixed(3)}, ${model.size.peers} peers\n` +
+    `token radar: odds AUC in-sample ${model.validation.insample.auc.toFixed(3)}, 5-fold CV ${model.validation.cv.odds_auc.toFixed(3)}, held-out ${model.validation.heldout.map((h) => `${h.split.split(' ')[0]} ${h.odds_auc.toFixed(3)}`).join(' / ')}\n` +
     `token radar: wrote ${join(out, 'board.json')}, ${join(out, 'data.js')}, ${join(out, 'dashboard')} (3 files), ${join(out, 'screenshots')} (${shots.length} images) and ${join(out, 'dossier.json')}\n`,
 );
